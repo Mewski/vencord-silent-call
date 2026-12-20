@@ -5,6 +5,7 @@ import {
     AUTO_RING_WINDOW_MS,
     CHANNEL_TYPE_DM,
     CHANNEL_TYPE_GROUP_DM,
+    createPostWrapper,
     extractRingChannelId,
     isTargetedRingBody,
     RingTracker,
@@ -197,5 +198,85 @@ describe("RingTracker", () => {
             }),
             { action: "drop", reason: "picker-none" },
         );
+    });
+});
+
+describe("createPostWrapper", () => {
+    it("forwards all extra arguments (like MessageQueue callback) and this binding on non-ring POSTs", () => {
+        const tracker = new RingTracker(() => 1_000);
+        let receivedThis: unknown;
+        let receivedArgs: unknown[] = [];
+
+        const original = function (this: unknown, ...args: unknown[]) {
+            receivedThis = this;
+            receivedArgs = args;
+            return "ok";
+        };
+
+        const wrapped = createPostWrapper(original, {
+            isActive: () => true,
+            getChannelType: () => CHANNEL_TYPE_GROUP_DM,
+            getSettings: () => defaultSettings,
+            tracker,
+        });
+
+        const ctx = { tag: "rest-api" };
+        const req = { url: "/channels/100/messages", body: { content: "hi" } };
+        const cb = () => {};
+        const result = wrapped.call(ctx, req, cb, "extra");
+
+        assert.equal(result, "ok");
+        assert.equal(receivedThis, ctx);
+        assert.deepEqual(receivedArgs, [req, cb, "extra"]);
+    });
+
+    it("preserves extra arguments when rewriting recipients on a picked ring", () => {
+        const tracker = new RingTracker(() => 1_000);
+        tracker.setPickerChoice("100", { mode: "only", recipients: ["u1"] });
+
+        let receivedArgs: unknown[] = [];
+        const original = (...args: unknown[]) => {
+            receivedArgs = args;
+            return "rewritten";
+        };
+
+        const wrapped = createPostWrapper(original, {
+            isActive: () => true,
+            getChannelType: () => CHANNEL_TYPE_GROUP_DM,
+            getSettings: () => defaultSettings,
+            tracker,
+        });
+
+        const cb = () => {};
+        const req = { url: "/channels/100/call/ring", body: { recipients: null } };
+        const result = wrapped(req, cb);
+
+        assert.equal(result, "rewritten");
+        assert.equal(receivedArgs.length, 2);
+        assert.deepEqual(receivedArgs[0], { url: "/channels/100/call/ring", body: { recipients: ["u1"] } });
+        assert.equal(receivedArgs[1], cb);
+    });
+
+    it("drops automatic Group DM rings without calling originalPost", async () => {
+        const tracker = new RingTracker(() => 1_000);
+        tracker.markCallStart("100");
+
+        let called = false;
+        const wrapped = createPostWrapper(
+            () => {
+                called = true;
+                return Promise.resolve("should-not-run");
+            },
+            {
+                isActive: () => true,
+                getChannelType: () => CHANNEL_TYPE_GROUP_DM,
+                getSettings: () => defaultSettings,
+                tracker,
+            },
+        );
+
+        const res = await wrapped({ url: "/channels/100/call/ring", body: { recipients: null } });
+        assert.equal(called, false);
+        assert.deepEqual(res, { ok: true, status: 204, body: null, headers: {}, text: "" });
     });
 });

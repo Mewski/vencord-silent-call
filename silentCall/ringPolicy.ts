@@ -47,6 +47,77 @@ export function isTargetedRingBody(body: unknown): boolean {
     return Array.isArray(recipients) && recipients.length > 0;
 }
 
+export interface RingRequestObject {
+    url: string;
+    body?: Record<string, unknown>;
+    [key: string]: unknown;
+}
+
+export function isRequestObject(req: unknown): req is RingRequestObject {
+    return typeof req === "object" && req !== null && "url" in req && typeof req.url === "string";
+}
+
+export function getRequestUrl(req: unknown): string | undefined {
+    if (typeof req === "string") return req;
+    return isRequestObject(req) ? req.url : undefined;
+}
+
+export type RawPostFn = (this: unknown, ...args: unknown[]) => unknown;
+
+export interface PostWrapperOptions {
+    isActive: () => boolean;
+    getChannelType: (channelId: string) => number | undefined;
+    getSettings: () => RingScopeSettings;
+    tracker: RingTracker;
+    onDecision?: (info: {
+        channelId: string;
+        channelType: number | undefined;
+        targeted: boolean;
+        decision: RingDecision;
+    }) => void;
+}
+
+export function createPostWrapper(originalPost: RawPostFn, opts: PostWrapperOptions): RawPostFn {
+    return function wrappedPost(this: unknown, ...args: unknown[]): unknown {
+        if (opts.isActive() && args.length > 0) {
+            const data = args[0];
+            const url = getRequestUrl(data);
+            const channelId = url ? extractRingChannelId(url) : null;
+            if (channelId) {
+                const channelType = opts.getChannelType(channelId);
+                const targeted = isRequestObject(data) && isTargetedRingBody(data.body);
+                const decision = opts.tracker.decide({
+                    channelId,
+                    channelType,
+                    targeted,
+                    settings: opts.getSettings(),
+                });
+
+                opts.onDecision?.({ channelId, channelType, targeted, decision });
+
+                if (decision.action === "drop") {
+                    const fakeRes = { ok: true, status: 204, body: null, headers: {}, text: "" };
+                    const maybeCallback = args[1];
+                    if (typeof maybeCallback === "function") {
+                        queueMicrotask(() => {
+                            (maybeCallback as (res: typeof fakeRes) => void)(fakeRes);
+                        });
+                        return undefined;
+                    }
+                    return Promise.resolve(fakeRes);
+                }
+
+                if (decision.action === "rewrite" && isRequestObject(data)) {
+                    const nextArgs = [...args];
+                    nextArgs[0] = { ...data, body: { ...data.body, recipients: decision.recipients } };
+                    return Reflect.apply(originalPost, this, nextArgs);
+                }
+            }
+        }
+        return Reflect.apply(originalPost, this, args);
+    };
+}
+
 export class RingTracker {
     private readonly pendingStarts = new Map<string, number>();
     private readonly pendingChoices = new Map<string, { choice: RingChoice; at: number; }>();

@@ -28,8 +28,8 @@ import type { MouseEvent as ReactMouseEvent } from "react";
 import {
     CHANNEL_TYPE_DM,
     CHANNEL_TYPE_GROUP_DM,
-    extractRingChannelId,
-    isTargetedRingBody,
+    createPostWrapper,
+    RawPostFn,
     RingChoice,
     RingTracker,
 } from "./ringPolicy";
@@ -68,62 +68,14 @@ const logger = new Logger("SilentCall");
 const tracker = new RingTracker();
 
 type PostFn = RestAPIType["post"];
-type RestRequestObject = Exclude<Parameters<PostFn>[0], string>;
-type RingRequest = RestRequestObject & { body?: Record<string, unknown>; };
 
 let originalPost: PostFn | null = null;
+let wrappedPost: PostFn | null = null;
 let active = false;
-
-function isRequestObject(req: unknown): req is RingRequest {
-    return typeof req === "object" && req !== null && "url" in req && typeof req.url === "string";
-}
-
-function getRequestUrl(req: unknown): string | undefined {
-    if (typeof req === "string") return req;
-    return isRequestObject(req) ? req.url : undefined;
-}
 
 function logDebug(message: string, details: Record<string, unknown>) {
     if (settings.store.debugLogs) logger.info(message, details);
 }
-
-const wrappedPost: PostFn = function (this: unknown, data) {
-    let nextData = data;
-    if (active) {
-        const url = getRequestUrl(data);
-        const channelId = url ? extractRingChannelId(url) : null;
-        if (channelId) {
-            let channelType: number | undefined;
-            try {
-                channelType = ChannelStore.getChannel(channelId)?.type;
-            } catch {
-                channelType = undefined;
-            }
-
-            const targeted = isRequestObject(data) && isTargetedRingBody(data.body);
-            const decision = tracker.decide({
-                channelId,
-                channelType,
-                targeted,
-                settings: {
-                    isEnabled: settings.store.isEnabled,
-                    silenceGroupCalls: settings.store.silenceGroupCalls,
-                    silenceDMCalls: settings.store.silenceDMCalls,
-                },
-            });
-
-            logDebug("ring request", { channelId, channelType, targeted, decision });
-
-            if (decision.action === "drop") {
-                return Promise.resolve({ ok: true, status: 204, body: null, headers: {}, text: "" });
-            }
-            if (decision.action === "rewrite" && isRequestObject(data)) {
-                nextData = { ...data, body: { ...data.body, recipients: decision.recipients } };
-            }
-        }
-    }
-    return originalPost!.call(this, nextData);
-};
 
 function onVoiceChannelSelect({ channelId }: { channelId?: string | null; }) {
     if (channelId) tracker.markCallStart(channelId);
@@ -347,11 +299,33 @@ export default definePlugin({
             return;
         }
 
+        // Discord's runtime RestAPI.post accepts variadic args (e.g. (req, callback) from MessageQueue)
+        // beyond Vencord's 1-arg type definition; forward all arguments untouched via createPostWrapper.
+        const wrapped = createPostWrapper(post as unknown as RawPostFn, {
+            isActive: () => active,
+            getChannelType: channelId => {
+                try {
+                    return ChannelStore.getChannel(channelId)?.type;
+                } catch {
+                    return undefined;
+                }
+            },
+            getSettings: () => ({
+                isEnabled: settings.store.isEnabled,
+                silenceGroupCalls: settings.store.silenceGroupCalls,
+                silenceDMCalls: settings.store.silenceDMCalls,
+            }),
+            tracker,
+            onDecision: info => logDebug("ring request", info),
+        }) as unknown as PostFn;
+
         try {
             originalPost = post as PostFn;
-            RestAPI.post = wrappedPost;
+            wrappedPost = wrapped;
+            RestAPI.post = wrapped;
         } catch (e) {
             originalPost = null;
+            wrappedPost = null;
             logger.error("RestAPI.post is not writable; plugin inactive", e);
             return;
         }
@@ -373,6 +347,7 @@ export default definePlugin({
             try {
                 RestAPI.post = originalPost;
                 originalPost = null;
+                wrappedPost = null;
             } catch (e) {
                 logger.error("failed to restore RestAPI.post", e);
             }
