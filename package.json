@@ -1,0 +1,11 @@
+{
+  "name": "vencord-silent-call",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Vencord userplugin to start Group DM and DM calls without ringing everyone.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  }
+}
